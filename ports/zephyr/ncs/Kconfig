@@ -186,6 +186,40 @@ config MEMFAULT_NRF_PLATFORM_BATTERY_NPM13XX_INIT_PRIORITY
           MEMFAULT_INIT_PRIORITY (higher priority) to ensure that the platform
           battery SOC can be collected during Memfault initialization.
 
+config MEMFAULT_NRF_CLOUD_FOTA_URL_CACHE
+        bool "Reuse a valid FOTA download URL when resuming a download"
+        default y
+        depends on MEMFAULT_ZEPHYR_FOTA_BACKEND_NRF_CLOUD_OVERRIDE
+        depends on DATE_TIME
+        help
+          Memfault issues a new signed download URL each time an update is
+          checked, and an interrupted download can only be resumed if the URL
+          is unchanged. When enabled, the last URL handed out is stored
+          together with its expiry time (the "expires" query parameter) and
+          reused for the same component instead of asking Memfault again while
+          it is still valid. A URL handed out for another component replaces
+          it. URLs without an expiry time are not stored.
+
+if MEMFAULT_NRF_CLOUD_FOTA_URL_CACHE
+
+config MEMFAULT_NRF_CLOUD_FOTA_URL_CACHE_URL_SIZE
+        int "Maximum length of a cached FOTA download URL, including terminator"
+        default 256
+        help
+          URLs that do not fit are not cached.
+
+config MEMFAULT_NRF_CLOUD_FOTA_URL_CACHE_EXPIRY_MARGIN_SEC
+        int "Minimum remaining validity of a cached FOTA URL in seconds"
+        default 900
+        help
+          A cached URL that expires within this time is discarded and
+          Memfault is asked for a new one. A download that is still running
+          when its URL expires cannot be resumed, so this should be at least
+          as long as the longest expected download (see FOTA_DL_TIMEOUT_MIN,
+          15 minutes by default).
+
+endif # MEMFAULT_NRF_CLOUD_FOTA_URL_CACHE
+
 menuconfig MEMFAULT_USE_NRF_CLOUD_COAP
         bool "Use nRF Cloud CoAP endpoint"
         depends on NETWORKING

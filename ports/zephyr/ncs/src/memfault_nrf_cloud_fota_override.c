@@ -9,6 +9,7 @@
 #include MEMFAULT_ZEPHYR_INCLUDE(kernel.h)
 
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "memfault/components.h"
@@ -19,6 +20,10 @@
 #include "net/nrf_cloud.h"
 #include "net/nrf_cloud_coap.h"
 #include "net/nrf_cloud_fota_poll.h"
+
+#if defined(CONFIG_MEMFAULT_NRF_CLOUD_FOTA_URL_CACHE)
+#include <date_time.h>
+#endif
 
 #include "memfault_fota_component_private.h"
 // clang-format on
@@ -32,31 +37,124 @@ static struct nrf_cloud_fota_poll_ctx *s_fota_ctx = NULL;
 // call skip the component checks when no app update is available.
 static bool s_app_only_requested = false;
 
-//! Takes ownership of @p url and releases it via memfault_zephyr_port_coap_release_download_url()
-//! before returning. The caller must not access @p url after this call.
-static int prv_build_job_from_url(char *url, enum nrf_cloud_fota_type fota_type,
-                                  const char *job_name,
-                                  struct nrf_cloud_fota_job_info *const job_out) {
+#if defined(CONFIG_MEMFAULT_NRF_CLOUD_FOTA_URL_CACHE)
+// Memfault issues a new signed download URL each time an update is checked, and fota_download only
+// resumes an interrupted download if the URL is unchanged. Keep the last URL handed out, with the
+// job name it belongs to ("APP" or the component software type) and its expiry time, and reuse it
+// for that job while it is still valid. Only one URL is kept: a URL handed out for another
+// component replaces it, as only one download can be active at a time.
+#define MEMFAULT_NRF_CLOUD_FOTA_URL_MAX_VALIDITY_SEC (2 * 24 * 60 * 60)
+
+static struct {
+  char name[NRF_CLOUD_FOTA_JOB_ID_SIZE];  // empty when the cache is empty
+  char url[CONFIG_MEMFAULT_NRF_CLOUD_FOTA_URL_CACHE_URL_SIZE];
+  int64_t expires_s;
+} s_url_cache;
+
+//! Empty the cache if it holds the URL of @p name
+static void prv_url_cache_invalidate(const char *name) {
+  if (strcmp(s_url_cache.name, name) == 0) {
+    s_url_cache.name[0] = '\0';
+  }
+}
+
+// Get the value of the "expires" query parameter, in seconds since the Unix epoch.
+static int prv_url_expires_get(const char *url, int64_t *expires_s) {
+  const char *query = strchr(url, '?');
+
+  while (query) {
+    query++;
+    if (strncmp(query, "expires=", strlen("expires=")) == 0) {
+      query += strlen("expires=");
+      char *end;
+      long long val = strtoll(query, &end, 10);
+      if ((end == query) || (val <= 0)) {
+        return -EINVAL;
+      }
+      *expires_s = val;
+      return 0;
+    }
+    query = strchr(query, '&');
+  }
+  return -ENOENT;
+}
+
+static void prv_url_cache_store(const char *name, const char *url) {
+  int64_t expires_s;
+
+  // Whatever was cached is replaced by the last URL handed out, also if this one is not cached
+  s_url_cache.name[0] = '\0';
+
+  if ((strlen(name) >= sizeof(s_url_cache.name)) || (strlen(url) >= sizeof(s_url_cache.url)) ||
+      (prv_url_expires_get(url, &expires_s) != 0)) {
+    MEMFAULT_LOG_DEBUG("FOTA URL for '%s' not cached", name);
+    return;
+  }
+
+  strcpy(s_url_cache.url, url);
+  s_url_cache.expires_s = expires_s;
+  strcpy(s_url_cache.name, name);
+}
+
+//! @return The cached URL for @p name if it is still valid for long enough, otherwise NULL
+static const char *prv_url_cache_get(const char *name) {
+  int64_t now_ms;
+
+  if (strcmp(s_url_cache.name, name) != 0) {
+    return NULL;
+  }
+
+  if (date_time_now(&now_ms) != 0) {
+    MEMFAULT_LOG_DEBUG("Current time unknown, not using cached FOTA URL");
+    return NULL;
+  }
+
+  int64_t remaining_s = s_url_cache.expires_s - (now_ms / MSEC_PER_SEC);
+
+  if (remaining_s <= CONFIG_MEMFAULT_NRF_CLOUD_FOTA_URL_CACHE_EXPIRY_MARGIN_SEC) {
+    MEMFAULT_LOG_INFO("Cached FOTA URL for '%s' has expired", name);
+    prv_url_cache_invalidate(name);
+    return NULL;
+  }
+
+  // A URL is not expected to be valid for days. A value this far ahead means the expiry was not
+  // read as seconds since the Unix epoch, so do not trust it.
+  if (remaining_s > MEMFAULT_NRF_CLOUD_FOTA_URL_MAX_VALIDITY_SEC) {
+    MEMFAULT_LOG_WARN("Cached FOTA URL for '%s' has an implausible expiry, not using it", name);
+    prv_url_cache_invalidate(name);
+    return NULL;
+  }
+
+  MEMFAULT_LOG_INFO("Reusing cached FOTA URL for '%s', valid for %lld s", name,
+                    (long long)remaining_s);
+  return s_url_cache.url;
+}
+#else
+#define prv_url_cache_invalidate(name)
+#define prv_url_cache_store(name, url)
+#define prv_url_cache_get(name) ((const char *)NULL)
+#endif  // CONFIG_MEMFAULT_NRF_CLOUD_FOTA_URL_CACHE
+
+static int prv_job_from_url(const char *url, enum nrf_cloud_fota_type fota_type,
+                            const char *job_name, struct nrf_cloud_fota_job_info *const job_out) {
   // Split the URL into host and file components, same pattern as memfault_fota.c.
   // Skip past the scheme (e.g. "https://") before searching for the path separator ('/').
-  char *host_start = strstr(url, "://");
+  const char *host_start = strstr(url, "://");
   host_start = host_start ? host_start + 3 : url;
-  char *file = strchr(host_start, '/');
+  const char *file = strchr(host_start, '/');
   if (!file) {
     MEMFAULT_LOG_ERROR("Invalid URL format");
-    memfault_zephyr_port_coap_release_download_url(&url);
     return -1;
   }
 
-  // Insert a null terminator to split host and file, so we can copy each substring.
-  *file = '\0';
+  const size_t host_len = file - host_start;
   file++;  // file now points to the path after the first '/'
 
-  MEMFAULT_LOG_DEBUG("Split URL - host: '%s', file: '%s'", host_start, file);
+  MEMFAULT_LOG_DEBUG("Split URL - host: '%.*s', file: '%s'", (int)host_len, host_start, file);
 
   // Use k_malloc so the allocations are compatible with nrf_cloud_coap_fota_job_free(),
   // which frees host, path, and id via k_free().
-  char *host = k_malloc(strlen(host_start) + 1);
+  char *host = k_malloc(host_len + 1);
   char *path = k_malloc(strlen(file) + 1);
 
   // nrf_cloud_fota_poll does memcpy(pending_job.id, job.id, NRF_CLOUD_FOTA_JOB_ID_SIZE) before
@@ -68,16 +166,15 @@ static int prv_build_job_from_url(char *url, enum nrf_cloud_fota_type fota_type,
     k_free(host);
     k_free(path);
     k_free(job_id);
-    memfault_zephyr_port_coap_release_download_url(&url);
     return -ENOMEM;
   }
 
   // nrf_cloud_coap_transport_proxy_dl_uri_get() prepends "https://" to the host, so pass the
   // bare hostname here, not the full URL which still carries the scheme.
-  strcpy(host, host_start);
+  memcpy(host, host_start, host_len);
+  host[host_len] = '\0';
   strcpy(path, file);
   strncpy(job_id, job_name, NRF_CLOUD_FOTA_JOB_ID_SIZE - 1);
-  memfault_zephyr_port_coap_release_download_url(&url);
 
   *job_out = (struct nrf_cloud_fota_job_info){
     .type = fota_type,
@@ -87,6 +184,17 @@ static int prv_build_job_from_url(char *url, enum nrf_cloud_fota_type fota_type,
     .file_size = 0,  // unused by nrf_cloud_download_start()
   };
   return 0;
+}
+
+//! Takes ownership of @p url and releases it via memfault_zephyr_port_coap_release_download_url()
+//! before returning. The caller must not access @p url after this call.
+static int prv_build_job_from_url(char *url, enum nrf_cloud_fota_type fota_type,
+                                  const char *job_name,
+                                  struct nrf_cloud_fota_job_info *const job_out) {
+  prv_url_cache_store(job_name, url);
+  int rv = prv_job_from_url(url, fota_type, job_name, job_out);
+  memfault_zephyr_port_coap_release_download_url(&url);
+  return rv;
 }
 
 // When set, __wrap_nrf_cloud_coap_fota_job_get returns this job directly, allowing
@@ -124,6 +232,13 @@ static int prv_check_component_update(const sMemfaultFotaComponent *component,
     return -EINVAL;
   }
 
+  const char *cached_url = prv_url_cache_get(component->software_type);
+
+  if (cached_url) {
+    int cached_rv = prv_job_from_url(cached_url, fota_type, component->software_type, job_out);
+    return (cached_rv < 0) ? cached_rv : 1;
+  }
+
   char *url = NULL;
   int rv = memfault_fota_component_url_get(component, &url);
 
@@ -156,6 +271,12 @@ static int prv_check_components(struct nrf_cloud_fota_job_info *const job_out) {
 //! check.
 static int prv_perform_fota_check(struct nrf_cloud_fota_job_info *const job_out, bool app_only) {
   MEMFAULT_LOG_DEBUG("Checking Memfault for FOTA update");
+
+  const char *cached_url = prv_url_cache_get("APP");
+
+  if (cached_url) {
+    return prv_job_from_url(cached_url, NRF_CLOUD_FOTA_APPLICATION, "APP", job_out);
+  }
 
   char *url = NULL;
   int rv = memfault_zephyr_port_coap_get_download_url(&url);
@@ -206,9 +327,14 @@ _Static_assert(__builtin_types_compatible_p(__typeof__(&nrf_cloud_coap_fota_job_
 int __real_nrf_cloud_coap_fota_job_update(const char *const job_id,
                                           const enum nrf_cloud_fota_status status,
                                           const char *const details);
-int __wrap_nrf_cloud_coap_fota_job_update(MEMFAULT_UNUSED const char *const job_id,
-                                          MEMFAULT_UNUSED const enum nrf_cloud_fota_status status,
+int __wrap_nrf_cloud_coap_fota_job_update(const char *const job_id,
+                                          const enum nrf_cloud_fota_status status,
                                           MEMFAULT_UNUSED const char *const details) {
+  // Interrupted or canceled downloads keep their URL so they can be resumed. Once the job is
+  // done, a later update check must ask Memfault again.
+  if ((status == NRF_CLOUD_FOTA_SUCCEEDED) || (status == NRF_CLOUD_FOTA_REJECTED)) {
+    prv_url_cache_invalidate(job_id);
+  }
   MEMFAULT_LOG_DEBUG("Skipping nRF Cloud FOTA job update");
   return 0;
 }
